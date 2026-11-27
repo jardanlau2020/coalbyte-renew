@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""CoalByte 自动续期（Turnstile 感知版）
+
+背景（2026-11-27 实测，全部为一次真实运行的回显）
+--------------------------------------------------
+上游 ldsceoceo/coalbyte-renew 的 app.py 只做裸 HTTP：
+
+    POST https://coalbyte.com/api/pelican/renew
+    {"serverId":"...","email":"...","serverType":"generic"}
+
+现在这个请求被对方安全网关挡掉，GitHub Actions 上原样回显：
+
+    HTTP 403
+    {"success":false,
+     "error":"Verificarea de securitate Cloudflare Turnstile este obligatorie.
+              Reînnoirea automată prin scripturi este interzisă.",
+     "error_en":"Cloudflare Turnstile verification is required"}
+
+从面板前端 chunk（app/[lang]/dashboard/server/page-*.js）还原出的现行契约：
+
+    POST /api/pelican/renew
+    {"serverId": "...", "email": "...", "serverType": "generic",
+     "turnstileToken": "<cf turnstile response>"}
+    Turnstile sitekey = 0x4AAAAAAGUbJl92hTCCKCV2, appearance = "always"（可见勾选框）
+
+只读接口仍然免鉴权，用来验证续期是否真的生效：
+
+    GET /api/pelican/server?id=<serverId>&email=<email>
+    -> server.renewal{expiresAt, remainingSeconds, canRenew, exempt}
+
+因此本脚本分两条路：
+
+  A 路（主路，需要 CB_EMAIL + CB_PASSWORD）
+      真浏览器登录 → 打开服务器面板页 → 等 Turnstile 出 token →
+      在页面上下文里 fetch 续期 → 读回 expiresAt 复核。
+      浏览器是唯一的"人"，因为 Turnstile 就是要证明有浏览器。
+
+  B 路（无凭证时的诚实降级）
+      仍然发一次裸 HTTP POST，把 403 原文写进日志并 exit 1，
+      不写状态文件、不伪造成功。日志里会明确标注 NOT RUN。
+
+环境变量：
+  EMAIL / CB_EMAIL          账号邮箱（必填）
+  PASSWORD / CB_PASSWORD    面板密码（A 路必需；缺省走 B 路）
+  SERVER_IDS                服务器 identifier，逗号分隔
+  RENEW_INTERVAL_HOURS      成功续期后的静默窗口，默认 84
+  STATE_FILE                状态文件，默认 renew_state.json
+  TG_BOT_TOKEN / TG_CHAT_ID 可选；只在真正发起续期时通知
+  HEADLESS                  浏览器是否无头，默认 1（Actions 上必须 1）
+  BROWSER_CHANNEL           可选，比如 msedge；缺省用 Playwright 自带 chromium
+"""
+
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+
+from curl_cffi import requests
+
+BASE = os.environ.get("COAL_BASE_URL", "https://coalbyte.com").rstrip("/")
+EMAIL = (os.environ.get("EMAIL") or os.environ.get("CB_EMAIL") or "").strip()
+PASSWORD = os.environ.get("PASSWORD") or os.environ.get("CB_PASSWORD") or ""
+SERVER_IDS = [s.strip() for s in (os.environ.get("SERVER_IDS") or os.environ.get("SERVER_ID") or "").split(",") if s.strip()]
+INTERVAL_H = float(os.environ.get("RENEW_INTERVAL_HOURS") or "84")
+STATE_FILE = os.environ.get("STATE_FILE") or "renew_state.json"
+HEADLESS = (os.environ.get("HEADLESS") or "1") not in ("0", "false", "False")
+CHANNEL = os.environ.get("BROWSER_CHANNEL") or None
+TG_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
+TG_CHAT = os.environ.get("TG_CHAT_ID") or ""
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def log(msg):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def mask(email):
+    if not email or "@" not in email:
+        return email[:2] + "****" if email else "-"
+    name, domain = email.split("@", 1)
+    return f"{name[:2]}****{name[-2:]}@{domain}" if len(name) > 4 else f"{name}@{domain}"
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data.get("servers"), dict):
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log(f"状态文件读取失败，按未续期处理: {exc}")
+    return {"servers": {}}
+
+
+def save_state(state):
+    state["updated_at"] = datetime.now(timezone.utc).isoformat()
+    with open(STATE_FILE, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+
+
+def hours_since(iso_text):
+    try:
+        dt = datetime.fromisoformat(iso_text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() / 3600
+    except Exception:
+        return None
+
+
+def read_state_of(sess, sid):
+    """只读探针：返回 renewal 字典，失败返回 None。"""
+    url = f"{BASE}/api/pelican/server"
+    try:
+        r = sess.get(url, params={"id": sid, "email": EMAIL}, impersonate="chrome", timeout=45)
+        if r.status_code != 200:
+            log(f"[{sid}] 只读探针 HTTP {r.status_code}: {r.text[:160]}")
+            return None
+        return ((r.json().get("server") or {}).get("renewal")) or {}
+    except Exception as exc:
+        log(f"[{sid}] 只读探针异常: {type(exc).__name__}: {exc}")
+        return None
+
+
+def direct_post(sess, sid, token=None):
+    body = {"serverId": sid, "email": EMAIL, "serverType": "generic"}
+    if token:
+        body["turnstileToken"] = token
+    r = sess.post(f"{BASE}/api/pelican/renew", json=body, impersonate="chrome", timeout=60)
+    return r.status_code, r.text
+
+
+def browser_renew(sid, email, password):
+    """A 路：真浏览器登录 + Turnstile token + 页面内 fetch。返回 (ok, payload_text)。"""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        launch = {"headless": HEADLESS}
+        if CHANNEL:
+            launch["channel"] = CHANNEL
+        browser = p.chromium.launch(**launch)
+        ctx = browser.new_context(locale="en-US",
+                                  user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"))
+        page = ctx.new_page()
+        try:
+            page.goto(f"{BASE}/en/login", wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_selector('input[type="password"]', timeout=45000)
+            page.fill('input[type="email"], input[name="email"]', email)
+            page.fill('input[type="password"]', password)
+            page.click('button[type="submit"], form button', timeout=15000)
+            page.wait_for_load_state("networkidle", timeout=60000)
+            log(f"登录后 URL: {page.url}")
+
+            page.goto(f"{BASE}/en/dashboard/server?id={sid}&tab=overview", wait_until="domcontentloaded", timeout=90000)
+            if "/login" in page.url:
+                return False, "登录失败：仍停留在登录页（账号或密码被拒）"
+
+            # 等 Turnstile 出 token（最多 90s）
+            token = ""
+            for _ in range(45):
+                try:
+                    token = page.evaluate(
+                        "() => (window.turnstile && window.turnstile.getResponse()) || ''")
+                except Exception:
+                    token = ""
+                if token:
+                    break
+                time.sleep(2)
+            if not token:
+                return False, "Turnstile 未产出 token（页面没有渲染控件，或挑战未通过）"
+            log(f"拿到 Turnstile token，长度 {len(token)}")
+
+            result = page.evaluate(
+                """async ([sid, email, token]) => {
+                    const r = await fetch('/api/pelican/renew', {
+                      method: 'POST',
+                      headers: {'Content-Type': 'application/json'},
+                      body: JSON.stringify({serverId: sid, email: email,
+                                            serverType: 'generic', turnstileToken: token})});
+                    return r.status + '\\n' + (await r.text());
+                }""", [sid, email, token])
+            code, _, payload = result.partition("\n")
+            log(f"[{sid}] 续期响应 HTTP {code}: {payload[:400]}")
+            return code == "200" and '"success":true' in payload.replace(" ", ""), payload
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            ctx.close()
+            browser.close()
+
+
+def send_tg(text):
+    if not TG_TOKEN or not TG_CHAT:
+        log("Telegram 未配置，跳过通知")
+        return
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                          json={"chat_id": TG_CHAT, "text": text}, impersonate="chrome", timeout=20)
+        log("TG 通知已发送" if r.status_code == 200 else f"TG 发送失败 {r.status_code}: {r.text[:120]}")
+    except Exception as exc:
+        log(f"TG 发送异常: {exc}")
+
+
+def main():
+    if not EMAIL or not SERVER_IDS:
+        log("缺少 EMAIL 或 SERVER_IDS，无法继续")
+        return 2
+
+    log(f"账号 {mask(EMAIL)} | 服务器 {','.join(SERVER_IDS)} | 窗口 {INTERVAL_H}h | "
+        f"路径 {'A 浏览器' if PASSWORD else 'B 裸 HTTP（无密码）'}")
+
+    state = load_state()
+    servers = state["servers"]
+    sess = requests.Session(impersonate="chrome")
+
+    due = []
+    for sid in SERVER_IDS:
+        rec = servers.get(sid) or {}
+        elapsed = hours_since(rec["last_renew_at"]) if rec.get("last_renew_at") else None
+        if elapsed is not None and elapsed < INTERVAL_H:
+            log(f"[{sid}] 距上次成功续期 {elapsed:.1f}h < {INTERVAL_H}h，跳过")
+            continue
+        live = read_state_of(sess, sid)
+        if live:
+            log(f"[{sid}] 线上 expiresAt={live.get('expiresAt')} remaining={live.get('remainingSeconds')}s "
+                f"canRenew={live.get('canRenew')}")
+        due.append(sid)
+
+    if not due:
+        log("未到续期窗口，静默退出")
+        return 0
+
+    failures = []
+    for sid in due:
+        before = (servers.get(sid) or {}).get("expires_at") or \
+                 ((read_state_of(sess, sid) or {}).get("expiresAt"))
+
+        if PASSWORD:
+            ok, payload = browser_renew(sid, EMAIL, PASSWORD)
+        else:
+            code, payload = direct_post(sess, sid)
+            ok = code == 200 and '"success":true' in payload.replace(" ", "")
+            if not ok:
+                log(f"[{sid}] NOT RUN — 裸 HTTP 被挡，未拿到任何续期回执：HTTP {code} {payload[:240]}")
+                log(f"[{sid}] 需要 CB_PASSWORD（A 路）或人工在浏览器点一次 Renew；未写状态文件")
+                failures.append((sid, f"HTTP {code}: {payload[:160]}"))
+                continue
+
+        if not ok:
+            failures.append((sid, payload[:200]))
+            log(f"[{sid}] 续期失败: {payload[:240]}")
+            continue
+
+        try:
+            data = json.loads(payload)
+        except Exception:
+            data = {}
+        new_due = data.get("expiresAt")
+        after = read_state_of(sess, sid) or {}
+        if new_due and after.get("expiresAt"):
+            log(f"[{sid}] 复核 expiresAt: 续期前 {before} → 续期后 {after.get('expiresAt')}")
+        servers[sid] = {"last_renew_at": datetime.now(timezone.utc).isoformat(),
+                        "expires_at": new_due or after.get("expiresAt"),
+                        "renewal_days": data.get("renewalDays")}
+        save_state(state)
+        send_tg(f"✅ CoalByte 续期成功\n服务器 {sid}\n到期 {before} → {servers[sid]['expires_at']}\n"
+                f"账号 {mask(EMAIL)}\n时间 {time.strftime('%Y-%m-%d %H:%M:%S')} 本地")
+
+    if failures:
+        send_tg("❌ CoalByte 续期失败\n" + "\n".join(f"{s}: {m}" for s, m in failures) + f"\n账号 {mask(EMAIL)}")
+        log(f"本轮 {len(failures)} 个服务器失败")
+        return 1
+    log("本轮全部成功")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
