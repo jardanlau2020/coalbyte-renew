@@ -12,12 +12,12 @@ permissions:
 
 concurrency:
   group: coalbyte-renew
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   renew-coalbyte:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -34,19 +34,26 @@ jobs:
       - name: 安装依赖
         run: |
           pip install curl_cffi
-
-      # 已移除上游的「bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)」步骤：
-      # 该步骤把仓库 secrets 暴露给一个第三方域名下发的脚本，且 Coalbyte 的
-      # /api/pelican/* 直连可答，无需代理。需要代理时再显式恢复并固定校验和。
+          # A 路（有 CB_PASSWORD）才需要真浏览器解 Turnstile；B 路不装，省两分钟
+          if [ -n "${CB_PASSWORD}" ]; then
+            pip install playwright
+            python -m playwright install --with-deps chromium
+          else
+            echo "未配置 CB_PASSWORD，走 B 路（裸 HTTP），不安装浏览器"
+          fi
+        env:
+          CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
 
       - name: 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
+          CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
           RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python -u app.py
+          TZ: Asia/Shanghai
+        run: python -u renew.py
 
       - name: 续期后复核（只读 GET，打印实际到期时间）
         if: always()
@@ -63,8 +70,7 @@ jobs:
                      % (urllib.parse.quote(sid), urllib.parse.quote(email)))
               try:
                   r = requests.get(url, impersonate="chrome", timeout=45)
-                  d = r.json()
-                  ren = (d.get("server") or {}).get("renewal") or {}
+                  ren = (r.json().get("server") or {}).get("renewal") or {}
                   print("[verify] %s HTTP=%s expiresAt=%s remainingSeconds=%s canRenew=%s"
                         % (sid, r.status_code, ren.get("expiresAt"), ren.get("remainingSeconds"), ren.get("canRenew")))
               except Exception as exc:
