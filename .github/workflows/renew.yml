@@ -3,11 +3,16 @@ name: Auto Renew CoalByte
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 0 */2 * *'
+    # 错开整点：免费面板对整点高频访问敏感（FL 既有经验）
+    - cron: '17 3 */2 * *'
 
 permissions:
   contents: write
   actions: write
+
+concurrency:
+  group: coalbyte-renew
+  cancel-in-progress: false
 
 jobs:
   renew-coalbyte:
@@ -30,12 +35,9 @@ jobs:
         run: |
           pip install curl_cffi
 
-      - name: 设置 sing-box 代理
-        continue-on-error: true
-        env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
-        run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+      # 已移除上游的「bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)」步骤：
+      # 该步骤把仓库 secrets 暴露给一个第三方域名下发的脚本，且 Coalbyte 的
+      # /api/pelican/* 直连可答，无需代理。需要代理时再显式恢复并固定校验和。
 
       - name: 运行续期脚本
         env:
@@ -45,6 +47,29 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python -u app.py
+
+      - name: 续期后复核（只读 GET，打印实际到期时间）
+        if: always()
+        env:
+          EMAIL: ${{ secrets.EMAIL }}
+          SERVER_IDS: ${{ secrets.SERVER_IDS }}
+        run: |
+          python - <<'PY'
+          import os, json, urllib.parse
+          from curl_cffi import requests
+          email = os.environ.get("EMAIL", "")
+          for sid in [s.strip() for s in os.environ.get("SERVER_IDS", "").split(",") if s.strip()]:
+              url = ("https://coalbyte.com/api/pelican/server?id=%s&email=%s"
+                     % (urllib.parse.quote(sid), urllib.parse.quote(email)))
+              try:
+                  r = requests.get(url, impersonate="chrome", timeout=45)
+                  d = r.json()
+                  ren = (d.get("server") or {}).get("renewal") or {}
+                  print("[verify] %s HTTP=%s expiresAt=%s remainingSeconds=%s canRenew=%s"
+                        % (sid, r.status_code, ren.get("expiresAt"), ren.get("remainingSeconds"), ren.get("canRenew")))
+              except Exception as exc:
+                  print("[verify] %s FAILED %s: %s" % (sid, type(exc).__name__, exc))
+          PY
 
       - name: 更新时间戳
         if: always()
