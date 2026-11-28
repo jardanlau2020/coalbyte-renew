@@ -50,6 +50,7 @@ jobs:
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
           RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
+          MIN_HOURS_LEFT: ${{ vars.MIN_HOURS_LEFT }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TZ: Asia/Shanghai
