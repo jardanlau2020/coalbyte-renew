@@ -44,6 +44,10 @@
   EMAIL / CB_EMAIL          账号邮箱（必填）
   PASSWORD / CB_PASSWORD    面板密码（A 路必需；缺省走 B 路）
   SERVER_IDS                服务器 identifier，逗号分隔
+  MIN_HOURS_LEFT            剩余时间高于此值就不动手，默认 72。
+                            没有这一条会被打回原形：状态文件只在成功时写，
+                            403 永远不写，于是每次 cron 都重试一次、
+                            每两天报一次假警。所以改成看线上的真实剩余时间。
   RENEW_INTERVAL_HOURS      成功续期后的静默窗口，默认 84
   STATE_FILE                状态文件，默认 renew_state.json
   TG_BOT_TOKEN / TG_CHAT_ID 可选；只在真正发起续期时通知
@@ -64,6 +68,7 @@ EMAIL = (os.environ.get("EMAIL") or os.environ.get("CB_EMAIL") or "").strip()
 PASSWORD = os.environ.get("PASSWORD") or os.environ.get("CB_PASSWORD") or ""
 SERVER_IDS = [s.strip() for s in (os.environ.get("SERVER_IDS") or os.environ.get("SERVER_ID") or "").split(",") if s.strip()]
 INTERVAL_H = float(os.environ.get("RENEW_INTERVAL_HOURS") or "84")
+MIN_HOURS_LEFT = float(os.environ.get("MIN_HOURS_LEFT") or "72")
 STATE_FILE = os.environ.get("STATE_FILE") or "renew_state.json"
 HEADLESS = (os.environ.get("HEADLESS") or "1") not in ("0", "false", "False")
 CHANNEL = os.environ.get("BROWSER_CHANNEL") or None
@@ -215,7 +220,7 @@ def main():
         return 2
 
     log(f"账号 {mask(EMAIL)} | 服务器 {','.join(SERVER_IDS)} | 窗口 {INTERVAL_H}h | "
-        f"路径 {'A 浏览器' if PASSWORD else 'B 裸 HTTP（无密码）'}")
+        f"剩余低于 {MIN_HOURS_LEFT}h 才动手 | 路径 {'A 浏览器' if PASSWORD else 'B 裸 HTTP（无密码）'}")
 
     state = load_state()
     servers = state["servers"]
@@ -232,6 +237,11 @@ def main():
         if live:
             log(f"[{sid}] 线上 expiresAt={live.get('expiresAt')} remaining={live.get('remainingSeconds')}s "
                 f"canRenew={live.get('canRenew')}")
+            remaining_h = (live.get("remainingSeconds") or 0) / 3600.0
+            if remaining_h > MIN_HOURS_LEFT:
+                log(f"[{sid}] 剩余 {remaining_h:.1f}h > {MIN_HOURS_LEFT}h，未到窗口，跳过（不请求续期、不发 TG）")
+                continue
+            log(f"[{sid}] 剩余 {remaining_h:.1f}h <= {MIN_HOURS_LEFT}h，进入续期")
         due.append(sid)
 
     if not due:
