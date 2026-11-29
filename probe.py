@@ -114,19 +114,41 @@ def hours_since(iso_text):
         return None
 
 
-def read_live(sid):
-    """只读探针。返回 renewal dict 或 None。"""
+def read_live(sid, tries=3, wait=6):
+    """只读探针。返回 (renewal dict | None, reason)。
+
+    2026-11-29 实测：/api/pelican/server 会整段挂起 —— 连不存在的 id 也超时，
+    而 /api/maintenance 0.8s 回 200、/en/login 0.3s 回 200。所以超时不能说成
+    「续期失败」，必须区分成「站点接口挂起」。
+    """
     url = f"{BASE}/api/pelican/server"
-    try:
-        r = requests.get(url, params={"id": sid, "email": EMAIL},
-                         impersonate="chrome", timeout=45)
-        if r.status_code != 200:
-            log(f"[{sid}] 探针 HTTP {r.status_code}: {r.text[:160]}")
-            return None
-        return ((r.json().get("server") or {}).get("renewal")) or {}
-    except Exception as exc:
-        log(f"[{sid}] 探针异常 {type(exc).__name__}: {exc}")
-        return None
+    last = ""
+    for i in range(1, tries + 1):
+        try:
+            r = requests.get(url, params={"id": sid, "email": EMAIL},
+                             impersonate="chrome", timeout=45)
+            if r.status_code != 200:
+                last = f"HTTP {r.status_code}: {r.text[:160]}"
+            else:
+                return (((r.json().get("server") or {}).get("renewal")) or {}), "ok"
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {str(exc)[:120]}"
+        log(f"[{sid}] 探针第 {i}/{tries} 次失败：{last}")
+        if i < tries:
+            time.sleep(wait)
+    return None, last
+
+
+def site_health():
+    """站点其余路径是否正常，用来把「接口挂起」和「整站故障」分开。"""
+    out = {}
+    for path in ("/api/maintenance", "/en/login"):
+        try:
+            r = requests.get(BASE + path, impersonate="chrome", timeout=20)
+            out[path] = r.status_code
+        except Exception as exc:
+            out[path] = type(exc).__name__
+    return out
 
 
 def supa_login(email, password):
@@ -263,9 +285,9 @@ def main():
 
     pending = []
     for sid in SERVER_IDS:
-        live = read_live(sid)
+        live, reason = read_live(sid)
         if live is None:
-            pending.append((sid, "probe_failed", None))
+            pending.append((sid, "probe_failed", {"reason": reason}))
             continue
         remaining_h = (live.get("remainingSeconds") or 0) / 3600.0
         log(f"[{sid}] expiresAt={live.get('expiresAt')} remaining={remaining_h:.1f}h canRenew={live.get('canRenew')}")
@@ -286,8 +308,14 @@ def main():
             if last and (hours_since(last) or 1e9) < COOLDOWN_H:
                 log(f"[{sid}] 探针失败，但 {COOLDOWN_H}h 内已告警，静默")
                 continue
-            send_tg(f"⚠️ CoalByte 探针失败\n服务器 {sid}\n账号 {mask(EMAIL)}\n"
-                    f"只读接口没回 JSON，续期状态未知\n时间 {time.strftime('%Y-%m-%d %H:%M:%S')}")
+            health = site_health()
+            hang = (health.get("/api/maintenance") == 200 or health.get("/en/login") == 200)
+            head = "⚠️ CoalByte 只读接口挂起（站点其余路径正常）" if hang else "⚠️ CoalByte 站点整体不可达"
+            send_tg(f"{head}\n服务器 {sid}\n"
+                    f"探测结果：{live.get('reason')}\n"
+                    f"旁证：{health}\n"
+                    f"结论：到期时间未核实，不是续期失败；等接口恢复后会自动重试\n"
+                    f"账号 {mask(EMAIL)}\n时间 {time.strftime('%Y-%m-%d %H:%M:%S')}")
             rec["last_alert_at"] = datetime.now(timezone.utc).isoformat()
             servers[sid] = rec
             save_state(state)
