@@ -110,8 +110,15 @@ def hours_since(iso_text):
 
 
 def cooled(rec):
+    """冷却判定。解析失败（时钟戳坏了）按「未冷却」处理并记日志——宁可报一次，也不要静默。"""
     last = rec.get("last_alert_at")
-    return bool(last) and (hours_since(last) or 1e9) < COOLDOWN_H
+    if not last:
+        return False
+    h = hours_since(last)
+    if h is None:
+        log(f"last_alert_at 解析失败（{last!r}），按未冷却处理")
+        return False
+    return h < COOLDOWN_H
 
 
 def mark_alert(rec):
@@ -542,6 +549,12 @@ def main():
         servers[sid] = rec
         save_state(state)
         failed = True
+        if cooled(rec):
+            log(f"[{sid}] {COOLDOWN_H}h 内已报过同类失败，静默（{r['stage']}）")
+            continue
+        mark_alert(rec)
+        servers[sid] = rec
+        save_state(state)
         if r["stage"] == "not_found":
             head = "❌ 续期入口未匹配（count=0）"
         elif r["stage"] in ("click_failed", "confirm_failed"):
