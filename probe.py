@@ -108,21 +108,28 @@ def hours_since(iso_text):
         return None
 
 
-def read_live(sid, tries=3, wait=6):
-    """只读探针。返回 (renewal|None, reason)。"""
+def read_live(sid, tries=5, wait=8):
+    """只读探针。返回 (renewal|None, 最后一次失败原因)。
+
+    2026-11-29 实测这个接口三种形态会交替出现：
+      200 正常 / curl(28) 45s 0 bytes 挂起 / 404 {"success":false,"error":"Server not found."}
+    所以必须多试几次，且把「最后一次到底是什么」原样带出去，不能一律写成 probe_timeout。
+    """
+    last = "no attempt"
     for i in range(1, tries + 1):
         try:
             r = requests.get(f"{BASE}/api/pelican/server", params={"id": sid, "email": EMAIL},
                              impersonate="chrome", timeout=45)
-            if r.status_code != 200:
-                log(f"[{sid}] 探针 HTTP {r.status_code}: {r.text[:160]}")
-            else:
+            if r.status_code == 200:
                 return (((r.json().get("server") or {}).get("renewal")) or {}), "ok"
+            last = f"HTTP {r.status_code}: {r.text[:120]}"
+            log(f"[{sid}] 探针第 {i}/{tries} 次：{last}")
         except Exception as exc:
-            log(f"[{sid}] 探针第 {i}/{tries} 次异常：{type(exc).__name__}: {exc}")
+            last = f"{type(exc).__name__}: {str(exc)[:100]}"
+            log(f"[{sid}] 探针第 {i}/{tries} 次异常：{last}")
         if i < tries:
             time.sleep(wait)
-    return None, "probe_timeout"
+    return None, last
 
 
 def site_health():
