@@ -88,8 +88,38 @@ SUPA_ANON = (
     "hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc")
 
 
+RENEW_SELECTORS = ('button:has-text("Renew")', 'button:has-text("Extend")',
+                   'a:has-text("Renew")', '[role="button"]:has-text("Renew")')
+
+# 会拦截点击的弹窗/横幅。2026-11-29 的失败 run 里，dump 到的按钮列表结尾有
+# 'GOT IT, CONTINUE'，说明页面当时挂着一个 dialog；弹窗开着时 Playwright 点其它元素
+# 会以 "element intercepts pointer events" 超时。原实现把这个异常吞了，报成"未找到按钮"。
+OVERLAY_SELECTORS = (
+    'button:has-text("GOT IT, CONTINUE")',
+    'button:has-text("Got it")',
+    'button:has-text("Accept")',
+    'button:has-text("I agree")',
+)
+
+
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def _dismiss_overlays(page):
+    """关掉会拦截点击的弹窗/横幅。返回是否点掉过任何一个。失败只记日志、不抛。"""
+    hit = False
+    for sel in OVERLAY_SELECTORS:
+        try:
+            loc = page.locator(sel)
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=3000)
+                hit = True
+                log(f"已关闭遮罩：{sel}")
+                page.wait_for_timeout(500)
+        except Exception as exc:
+            log(f"[probe] 关遮罩 {sel} 失败: {type(exc).__name__}")
+    return hit
 
 
 def mask(email):
@@ -217,23 +247,47 @@ def browser_renew(sid, email, password):
 
             # Turnstile 的控件是挂在"续期弹窗"里的，不点按钮不会渲染（chunk 里 appearance:"always"，
             # 但 turnstile.render 只在 dialog 挂载时调用）。所以先点按钮，再等 token。
+            #
+            # 2026-11-29 修（三个缺陷）：
+            #   ① 原实现只 wait_for_timeout(8000) 后立刻试选择器 —— 换成显式 wait_for_selector
+            #   ② 原实现 except Exception: continue 把「没渲染」和「渲染了但点不动」混成同一句
+            #      「未找到续期按钮」—— 现在每个选择器都记 count 与异常原文
+            #   ③ 点之前先关遮罩（'GOT IT, CONTINUE' 这类 dialog 会拦截 click），失败后关掉再重试一次
+            _dismiss_overlays(page)
+
             clicked = False
-            for sel in ('button:has-text("Renew")', 'button:has-text("Extend")',
-                        'a:has-text("Renew")', '[role="button"]:has-text("Renew")'):
+            for sel in RENEW_SELECTORS:
+                try:
+                    page.wait_for_selector(sel, timeout=15000, state="visible")
+                except Exception as exc:
+                    log(f"[probe] {sel} 等不到可见元素: {type(exc).__name__}")
+                    continue
                 try:
                     loc = page.locator(sel)
-                    if loc.count():
-                        loc.first.click(timeout=8000)
-                        clicked = True
-                        log(f"已点击续期入口：{sel}")
-                        break
-                except Exception:
-                    continue
+                    n = loc.count()
+                    log(f"[probe] {sel} count={n}")
+                    if not n:
+                        continue
+                    loc.first.click(timeout=8000)
+                    clicked = True
+                    log(f"已点击续期入口：{sel}")
+                    break
+                except Exception as exc:
+                    log(f"[probe] click {sel} 抛异常: {type(exc).__name__}: {str(exc)[:200]}")
+                    try:
+                        if _dismiss_overlays(page):
+                            loc.first.click(timeout=8000)
+                            clicked = True
+                            log(f"已点击续期入口（关遮罩后重试成功）：{sel}")
+                            break
+                    except Exception as exc2:
+                        log(f"[probe] 关遮罩后仍点不动 {sel}: {type(exc2).__name__}: {str(exc2)[:200]}")
             if not clicked:
                 labels = page.eval_on_selector_all(
                     "button, [role='button']",
                     "els => els.map(e => (e.innerText||'').trim()).filter(Boolean).slice(0,40)")
-                log(f"未找到续期按钮，页面按钮：{labels}")
+                log(f"未找到可点击的续期入口（已在 {len(RENEW_SELECTORS)} 个选择器上逐条记录 count 与异常）；"
+                    f"页面按钮：{labels}")
 
             token = ""
             for _ in range(30):
