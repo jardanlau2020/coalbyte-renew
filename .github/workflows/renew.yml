@@ -1,21 +1,21 @@
-name: Auto Renew CoalByte
+name: CoalByte Renewal Probe
 
 on:
   workflow_dispatch:
   schedule:
-    # 错开整点：免费面板对整点高频访问敏感（FL 既有经验）
-    - cron: '17 3 */2 * *'
+    # 错开整点。探测每 6 小时一次：周期 5 天，窗口 72h，留足缓冲又不打扰对方
+    - cron: '23 */6 * * *'
 
 permissions:
   contents: write
   actions: write
 
 concurrency:
-  group: coalbyte-renew
+  group: coalbyte-probe
   cancel-in-progress: true
 
 jobs:
-  renew-coalbyte:
+  probe-coalbyte:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
@@ -32,38 +32,38 @@ jobs:
           python-version: '3.13'
 
       - name: 安装依赖
+        env:
+          CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
         run: |
           pip install curl_cffi
-          # A 路（有 CB_PASSWORD）才需要真浏览器解 Turnstile；B 路不装，省两分钟
+          # 只有配了 CB_PASSWORD 才做浏览器可点性判定；否则只跑接口探针
           if [ -n "${CB_PASSWORD}" ]; then
             pip install playwright
             python -m playwright install --with-deps chromium
           else
-            echo "未配置 CB_PASSWORD，走 B 路（裸 HTTP），不安装浏览器"
+            echo "未配置 CB_PASSWORD，跳过浏览器，只做接口探针"
           fi
-        env:
-          CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
 
-      - name: 运行续期脚本
+      - name: 探测并告警（不点击、不续期）
         env:
           EMAIL: ${{ secrets.EMAIL }}
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
-          RENEW_INTERVAL_HOURS: ${{ vars.RENEW_INTERVAL_HOURS }}
           MIN_HOURS_LEFT: ${{ vars.MIN_HOURS_LEFT }}
+          ALERT_COOLDOWN_HOURS: ${{ vars.ALERT_COOLDOWN_HOURS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TZ: Asia/Shanghai
-        run: python -u renew.py
+        run: python -u probe.py
 
-      - name: 续期后复核（只读 GET，打印实际到期时间）
+      - name: 复查线上到期时间（只读）
         if: always()
         env:
           EMAIL: ${{ secrets.EMAIL }}
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
         run: |
           python - <<'PY'
-          import os, json, urllib.parse
+          import os, urllib.parse
           from curl_cffi import requests
           email = os.environ.get("EMAIL", "")
           for sid in [s.strip() for s in os.environ.get("SERVER_IDS", "").split(",") if s.strip()]:
@@ -94,17 +94,17 @@ jobs:
             git push origin main
           fi
 
-      - name: 清理旧的工作流运行记录
+      # 只删 7 天前的旧记录，且永远跳过最新一条（也就是本次运行的记录）。
+      # 旧写法「count>1 就删」会把验证用的那条一起冲掉。
+      - name: 清理 7 天前的运行记录（保留最新一条）
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
-          count=0
+          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 \
+                   --json databaseId,createdAt \
+                   --jq '.[1:] | .[] | select((now - (.createdAt|fromdateiso8601)) > 604800) | .databaseId')
           for run_id in $runs; do
-            count=$((count + 1))
-            if [ $count -gt 1 ]; then
-              echo "删除运行记录: $run_id"
-              gh run delete $run_id || true
-            fi
+            echo "删除旧记录: $run_id"
+            gh run delete $run_id || true
           done
