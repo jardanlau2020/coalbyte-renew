@@ -79,37 +79,56 @@ def gh(method, path, body=None):
         return e.code, e.read().decode()[:200]
 
 
-def api_alive():
+def api_alive(tries=5, wait=8):
+    """任意一次 200 且 body 含 renewal 就算恢复。
+
+    实测这个接口三态交替（同一分钟内 200 / curl(28) 超时 / 404 Server not found），
+    所以「连续成功」是错的判据——它会把真恢复误判成没恢复。
+    判活只回答一个问题：现在这一刻能不能读到数据。读到一次就是能。
+    """
     from curl_cffi import requests
     url = "https://coalbyte.com/api/pelican/server"
-    last = ""
-    for i in (1, 2):
+    attempts = []
+    last = "no attempt"
+    for i in range(1, tries + 1):
         t0 = time.time()
         try:
             r = requests.get(url, params={"id": SID, "email": EMAIL},
-                             impersonate="chrome", timeout=25)
+                             impersonate="chrome", timeout=45)
             dt = time.time() - t0
             if r.status_code == 200 and "renewal" in r.text:
-                ren = (r.json().get("server") or {}).get("renewal") or {}
-                return True, f"HTTP 200 {dt:.1f}s expiresAt={ren.get('expiresAt')} remaining={ren.get('remainingSeconds')}"
+                try:
+                    ren = (r.json().get("server") or {}).get("renewal") or {}
+                    detail = (f"HTTP 200 {dt:.1f}s expiresAt={ren.get('expiresAt')} "
+                              f"remaining={ren.get('remainingSeconds')}")
+                except Exception as exc:
+                    detail = f"HTTP 200 {dt:.1f}s（renewal 解析失败 {type(exc).__name__}: {exc}）"
+                attempts.append(f"#{i} 200")
+                log(f"判活第 {i}/{tries} 次：{detail} -> 判定已恢复")
+                return True, detail, attempts
             last = f"HTTP {r.status_code} {dt:.1f}s {r.text[:120]}"
         except Exception as exc:
             last = f"{type(exc).__name__}: {str(exc)[:100]}"
-        log(f"判活第 {i}/2 次失败：{last}")
-    return False, last
+        attempts.append(f"#{i} {'HTTP' if last.startswith('HTTP') else 'ERR'}")
+        log(f"判活第 {i}/{tries} 次失败：{last}")
+        if i < tries:
+            time.sleep(wait)
+    return False, last, attempts
 
 
 def main():
     st = load_state()
-    alive, detail = api_alive()
-    log(f"alive={alive} detail={detail}")
+    alive, detail, attempts = api_alive(tries=5, wait=8)
+    log(f"alive={alive} detail={detail} attempts={attempts}")
 
     if not alive:
         today = date.today().isoformat()
         if st.get("last_alert_date") == today:
             log("今天已告警过，静默")
             return 0
-        tg(f"⚠️ CoalByte 只读接口仍不可用\n{detail}\n"
+        tg(f"⚠️ CoalByte 只读接口仍不可用\n"
+           f"5 次尝试：{' / '.join(attempts)}\n"
+           f"最后一次：{detail}\n"
            f"接口恢复后会自动补一次续期验证，不需要你做任何事。\n"
            f"今天只发这一条。")
         st["last_alert_date"] = today
@@ -132,7 +151,8 @@ def main():
     st["evidence_done"] = True
     st["evidence_dispatched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     save_state(st)
-    tg(f"🔔 CoalByte 接口恢复，已触发一轮点击验证（CLICK=1）\n{detail}\n"
+    tg(f"🔔 CoalByte 接口恢复，已触发一轮点击验证（CLICK=1）\n"
+       f"{detail}\n尝试序列：{' / '.join(attempts)}\n"
        f"去 Actions 看 CoalByte Renewal Probe 最新一次运行。只跑这一轮。")
     return 0
 
