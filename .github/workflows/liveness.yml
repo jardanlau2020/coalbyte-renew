@@ -50,18 +50,23 @@ jobs:
       - name: 提交判活状态
         if: always()
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add .state/liveness.json 2>/dev/null || true
+          # 不许吞错：这个文件本该一直存在（仓库里有初始版本）
+          test -f .state/liveness.json || { echo "::error::.state/liveness.json 不存在，判活状态无法落盘"; exit 1; }
+          git add -- .state/liveness.json
           if git diff --cached --quiet; then
             echo "No state change"
             exit 0
           fi
+          # 不从 payload 猜默认分支（schedule 事件是否带该字段未被证实）；
+          # 取不到就炸，静默跳过等于状态永不落盘 + liveness 无限 dispatch
+          DEFAULT_BRANCH="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          : "${DEFAULT_BRANCH:?没有解析到默认分支名，拒绝写回判断}"
           if [ "${GITHUB_REF_NAME}" != "${DEFAULT_BRANCH}" ]; then
             echo "本次在分支 ${GITHUB_REF_NAME} 上运行，状态不写回（只在 ${DEFAULT_BRANCH} 落盘）"
-            git checkout -- . 2>/dev/null || true
             exit 0
           fi
           git commit -m "state: liveness $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
