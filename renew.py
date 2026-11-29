@@ -215,6 +215,26 @@ def browser_renew(sid, email, password):
                 return False, ("被反广告墙挡住（出口连不上 al5sm.com / pagead2，判成 AdBlock）；"
                                "换出口再试，代码不用改")
 
+            # Turnstile 的控件是挂在"续期弹窗"里的，不点按钮不会渲染（chunk 里 appearance:"always"，
+            # 但 turnstile.render 只在 dialog 挂载时调用）。所以先点按钮，再等 token。
+            clicked = False
+            for sel in ('button:has-text("Renew")', 'button:has-text("Extend")',
+                        'a:has-text("Renew")', '[role="button"]:has-text("Renew")'):
+                try:
+                    loc = page.locator(sel)
+                    if loc.count():
+                        loc.first.click(timeout=8000)
+                        clicked = True
+                        log(f"已点击续期入口：{sel}")
+                        break
+                except Exception:
+                    continue
+            if not clicked:
+                labels = page.eval_on_selector_all(
+                    "button, [role='button']",
+                    "els => els.map(e => (e.innerText||'').trim()).filter(Boolean).slice(0,40)")
+                log(f"未找到续期按钮，页面按钮：{labels}")
+
             token = ""
             for _ in range(30):
                 try:
@@ -223,9 +243,19 @@ def browser_renew(sid, email, password):
                     token = ""
                 if token:
                     break
+                # 可见勾选框：点一下 iframe
+                try:
+                    for fr in page.frames:
+                        if "challenges.cloudflare.com" in (fr.url or "") and clicked:
+                            bb = fr.frame_element().bounding_box()
+                            if bb and bb.get("width", 0) > 10:
+                                page.mouse.click(bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2)
+                                break
+                except Exception:
+                    pass
                 page.wait_for_timeout(3000)
             if not token:
-                return False, f"Turnstile 未产出 token（页面 {page.url}）"
+                return False, f"Turnstile 未产出 token（已点击={clicked}，页面 {page.url}）"
             log(f"拿到 Turnstile token，长度 {len(token)}")
 
             result = page.evaluate(
