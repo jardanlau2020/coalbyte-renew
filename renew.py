@@ -78,6 +78,15 @@ TG_CHAT = os.environ.get("TG_CHAT_ID") or ""
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
+# CoalByte 的登录是 Supabase GoTrue（chunk app/[lang]/login/page-*.js 里 signInWithPassword，
+# 报错文案 "Invalid login credentials" 是 GoTrue 原文）。这两个值从 /en/login 的 chunk 取，2026-11-29。
+SUPA = "https://qkizsksiasriyrifkimk.supabase.co"
+SUPA_REF = "qkizsksiasriyrifkimk"
+SUPA_ANON = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+    "eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFraXpza3NpYXNyaXlyaWZraW1rIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODc1MDM3NjEsImV4cCI6MjEwMzA3OTc2MX0."
+    "hJSzbl1YtMiaSQr0lKc5pS-ey6eomF9nirpPfZF9qLc")
+
 
 def log(msg):
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -142,52 +151,87 @@ def direct_post(sess, sid, token=None):
     return r.status_code, r.text
 
 
+def supa_login(email, password):
+    """CoalByte 的登录是 Supabase GoTrue，不是表单。返回 (session, error)。
+
+    anon key 与 project url 从 /en/login 的 chunk 里取（2026-11-29）。
+    这条只验凭证，不碰 Turnstile。
+    """
+    try:
+        r = requests.post(f"{SUPA}/auth/v1/token?grant_type=password",
+                          headers={"apikey": SUPA_ANON, "Content-Type": "application/json"},
+                          json={"email": email, "password": password},
+                          impersonate="chrome", timeout=45)
+    except Exception as exc:
+        return None, f"Supabase 请求异常 {type(exc).__name__}: {exc}"
+    if r.status_code != 200:
+        return None, f"Supabase 登录 HTTP {r.status_code}: {r.text[:200]}"
+    return r.json(), None
+
+
 def browser_renew(sid, email, password):
-    """A 路：真浏览器登录 + Turnstile token + 页面内 fetch。返回 (ok, payload_text)。"""
+    """A 路：Supabase 拿会话 → 注入浏览器 → 面板页等 Turnstile → 页面内 POST。
+
+    不走登录表单：CI 上表单点了没反应（2026-11-29 run 46176013076，登录后仍停在 /en/login）。
+    凭证本身是好的，Supabase GoTrue 直连 HTTP 200 证明过。
+    """
     from playwright.sync_api import sync_playwright
+
+    sess, err = supa_login(email, password)
+    if err:
+        return False, err
+    log(f"Supabase 登录成功，token 长度 {len(sess.get('access_token', ''))}")
+
+    store = json.dumps({
+        "access_token": sess.get("access_token", ""),
+        "token_type": sess.get("token_type", "bearer"),
+        "expires_in": sess.get("expires_in", 3600),
+        "expires_at": sess.get("expires_at", int(time.time()) + 3600),
+        "refresh_token": sess.get("refresh_token", ""),
+        "user": sess.get("user", {}),
+    })
+    key = f"sb-{SUPA_REF}-auth-token"
+    init = ("(() => { try { localStorage.setItem(%s, %s); } catch (e) {} })();"
+            % (json.dumps(key), json.dumps(store)))
 
     with sync_playwright() as p:
         launch = {"headless": HEADLESS}
         if CHANNEL:
             launch["channel"] = CHANNEL
+        if os.environ.get("BROWSER_EXE"):
+            launch["executable_path"] = os.environ["BROWSER_EXE"]
         browser = p.chromium.launch(**launch)
-        ctx = browser.new_context(locale="en-US",
-                                  user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"))
+        ctx = browser.new_context(locale="en-US", user_agent=UA)
+        ctx.add_init_script(init)
         page = ctx.new_page()
         try:
-            page.goto(f"{BASE}/en/login", wait_until="domcontentloaded", timeout=90000)
-            page.wait_for_selector('input[type="password"]', timeout=45000)
-            page.fill('input[type="email"], input[name="email"]', email)
-            page.fill('input[type="password"]', password)
-            page.click('button[type="submit"], form button', timeout=15000)
-            page.wait_for_load_state("networkidle", timeout=60000)
-            log(f"登录后 URL: {page.url}")
+            page.goto(f"{BASE}/en/dashboard/server?id={sid}&tab=overview",
+                      wait_until="domcontentloaded", timeout=90000)
+            page.wait_for_timeout(8000)
+            body = page.inner_text("body")
+            if "Client Area Login" in body or "/login" in page.url:
+                return False, "会话注入未生效：仍被送到登录页"
+            if "AdBlock" in body or "ANTI-ADBLOCK" in body:
+                return False, ("被反广告墙挡住（出口连不上 al5sm.com / pagead2，判成 AdBlock）；"
+                               "换出口再试，代码不用改")
 
-            page.goto(f"{BASE}/en/dashboard/server?id={sid}&tab=overview", wait_until="domcontentloaded", timeout=90000)
-            if "/login" in page.url:
-                return False, "登录失败：仍停留在登录页（账号或密码被拒）"
-
-            # 等 Turnstile 出 token（最多 90s）
             token = ""
-            for _ in range(45):
+            for _ in range(30):
                 try:
-                    token = page.evaluate(
-                        "() => (window.turnstile && window.turnstile.getResponse()) || ''")
+                    token = page.evaluate("() => (window.turnstile && window.turnstile.getResponse()) || ''")
                 except Exception:
                     token = ""
                 if token:
                     break
-                time.sleep(2)
+                page.wait_for_timeout(3000)
             if not token:
-                return False, "Turnstile 未产出 token（页面没有渲染控件，或挑战未通过）"
+                return False, f"Turnstile 未产出 token（页面 {page.url}）"
             log(f"拿到 Turnstile token，长度 {len(token)}")
 
             result = page.evaluate(
                 """async ([sid, email, token]) => {
                     const r = await fetch('/api/pelican/renew', {
-                      method: 'POST',
-                      headers: {'Content-Type': 'application/json'},
+                      method: 'POST', headers: {'Content-Type': 'application/json'},
                       body: JSON.stringify({serverId: sid, email: email,
                                             serverType: 'generic', turnstileToken: token})});
                     return r.status + '\\n' + (await r.text());
