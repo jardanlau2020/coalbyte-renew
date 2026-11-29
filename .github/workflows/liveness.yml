@@ -1,0 +1,59 @@
+name: CoalByte API Liveness
+
+# 只干一件事：每小时的只读判活。恢复那一刻触发一次点击验证，然后闭嘴。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '11 * * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: coalbyte-liveness
+  cancel-in-progress: true
+
+jobs:
+  liveness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: 设置 Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: 安装依赖
+        run: pip install curl_cffi
+
+      - name: 判活（恢复则触发一次 CLICK=1 验证）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMAIL: ${{ secrets.EMAIL }}
+          SERVER_IDS: ${{ secrets.SERVER_IDS }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TZ: Asia/Shanghai
+        run: python -u liveness.py
+
+      - name: 提交判活状态
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .state/liveness.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "No state change"
+          else
+            git commit -m "state: liveness $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+            git pull --rebase origin main || true
+            git push origin main
+          fi
