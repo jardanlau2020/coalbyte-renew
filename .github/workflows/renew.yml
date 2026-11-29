@@ -101,6 +101,8 @@ jobs:
 
       - name: 更新时间戳与状态
         if: always()
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -109,6 +111,13 @@ jobs:
           git add renew_state.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "No need to commit"
+            exit 0
+          fi
+          # 在分支上被 dispatch 时不要把分支 rebase 到 main（add/add 必冲突），
+          # 只在默认分支上落盘。分支上的状态本来也不该写回 main。
+          if [ "${GITHUB_REF_NAME}" != "${DEFAULT_BRANCH}" ]; then
+            echo "本次在分支 ${GITHUB_REF_NAME} 上运行，状态不写回（只在 ${DEFAULT_BRANCH} 落盘）"
+            git checkout -- . 2>/dev/null || true
             exit 0
           fi
           git commit -m "time: Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
