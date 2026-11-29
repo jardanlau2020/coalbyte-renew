@@ -3,8 +3,9 @@
 """每小时判活：/api/pelican/server 是否恢复。
 
 只做两件事：
-  1. 挂了 → 一天最多一条告警。
-  2. 恢复了，且还没补过证据 → dispatch 一轮 renew.yml 且 CLICK=1，然后落 flag，永不再点。
+  1. 挂了 → 一天最多一条告警（last_alert_date）。
+  2. 恢复了、且还在窗口内、且补证据次数没超 → dispatch 一轮 renew.yml 带 click=1。
+     dispatch 成功那一刻发一条 TG，之后这个分支只写日志，不再发。
 
 状态存在 .state/liveness.json，由 workflow 提交回仓库。
 """
@@ -14,7 +15,6 @@ import os
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import date
 
@@ -22,9 +22,13 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "jardanlau2020/coalbyte-renew")
 GH = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 EMAIL = os.environ.get("EMAIL", "")
 SID = (os.environ.get("SERVER_IDS") or "").split(",")[0].strip()
+MIN_HOURS_LEFT = float(os.environ.get("MIN_HOURS_LEFT") or "72")
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 TG_CHAT = os.environ.get("TG_CHAT_ID") or ""
 STATE = os.environ.get("STATE_PATH") or ".state/liveness.json"
+MAX_EVIDENCE_ATTEMPTS = int(os.environ.get("MAX_EVIDENCE_ATTEMPTS") or "3")
+TRIES = int(os.environ.get("LIVENESS_TRIES") or "5")
+WAIT = float(os.environ.get("LIVENESS_WAIT") or "8")
 
 
 def log(m):
@@ -41,7 +45,7 @@ def load_state():
         log(f"状态文件不存在，按初始值处理: {STATE}")
     except Exception as exc:
         log(f"状态文件读取失败 {type(exc).__name__}: {exc}")
-    return {"evidence_done": False, "last_alert_date": ""}
+    return {"evidence_attempts": 0, "last_alert_date": ""}
 
 
 def save_state(d):
@@ -79,17 +83,15 @@ def gh(method, path, body=None):
         return e.code, e.read().decode()[:200]
 
 
-def api_alive(tries=5, wait=8):
+def api_alive(tries=TRIES, wait=WAIT):
     """任意一次 200 且 body 含 renewal 就算恢复。
 
-    实测这个接口三态交替（同一分钟内 200 / curl(28) 超时 / 404 Server not found），
-    所以「连续成功」是错的判据——它会把真恢复误判成没恢复。
-    判活只回答一个问题：现在这一刻能不能读到数据。读到一次就是能。
+    三态抖动（200 / curl(28) 超时 / 404 Server not found）下，「连续成功」是错判据：
+    它会把真恢复误判成没恢复。读到一次就是能。
     """
     from curl_cffi import requests
     url = "https://coalbyte.com/api/pelican/server"
-    attempts = []
-    last = "no attempt"
+    attempts, last = [], "no attempt"
     for i in range(1, tries + 1):
         t0 = time.time()
         try:
@@ -97,28 +99,29 @@ def api_alive(tries=5, wait=8):
                              impersonate="chrome", timeout=45)
             dt = time.time() - t0
             if r.status_code == 200 and "renewal" in r.text:
-                try:
-                    ren = (r.json().get("server") or {}).get("renewal") or {}
-                    detail = (f"HTTP 200 {dt:.1f}s expiresAt={ren.get('expiresAt')} "
-                              f"remaining={ren.get('remainingSeconds')}")
-                except Exception as exc:
-                    detail = f"HTTP 200 {dt:.1f}s（renewal 解析失败 {type(exc).__name__}: {exc}）"
-                attempts.append(f"#{i} 200")
-                log(f"判活第 {i}/{tries} 次：{detail} -> 判定已恢复")
-                return True, detail, attempts
-            last = f"HTTP {r.status_code} {dt:.1f}s {r.text[:120]}"
+                renewal = (r.json().get("server") or {}).get("renewal") or {}
+                if renewal.get("expiresAt"):
+                    attempts.append(f"#{i} 200")
+                    detail = (f"HTTP 200 {dt:.1f}s expiresAt={renewal.get('expiresAt')} "
+                              f"remaining={renewal.get('remainingSeconds')}")
+                    log(f"判活第 {i}/{tries} 次：{detail} -> 判定已恢复")
+                    return True, detail, renewal, attempts
+                last = f"HTTP 200 但 renewal 为空：{r.text[:120]}"
+            else:
+                last = f"HTTP {r.status_code} {dt:.1f}s {r.text[:120]}"
         except Exception as exc:
             last = f"{type(exc).__name__}: {str(exc)[:100]}"
         attempts.append(f"#{i} {'HTTP' if last.startswith('HTTP') else 'ERR'}")
         log(f"判活第 {i}/{tries} 次失败：{last}")
         if i < tries:
             time.sleep(wait)
-    return False, last, attempts
+    return False, last, {}, attempts
 
 
 def main():
     st = load_state()
-    alive, detail, attempts = api_alive(tries=5, wait=8)
+    st.setdefault("evidence_attempts", 0)
+    alive, detail, renewal, attempts = api_alive()
     log(f"alive={alive} detail={detail} attempts={attempts}")
 
     if not alive:
@@ -127,33 +130,40 @@ def main():
             log("今天已告警过，静默")
             return 0
         tg(f"⚠️ CoalByte 只读接口仍不可用\n"
-           f"5 次尝试：{' / '.join(attempts)}\n"
-           f"最后一次：{detail}\n"
-           f"接口恢复后会自动补一次续期验证，不需要你做任何事。\n"
-           f"今天只发这一条。")
+           f"{TRIES} 次尝试：{' / '.join(attempts)}\n最后一次：{detail}\n"
+           f"接口恢复后会自动补一次续期验证，不需要你做任何事。\n今天只发这一条。")
         st["last_alert_date"] = today
         save_state(st)
         return 0
 
-    if st.get("evidence_done"):
-        log("接口已恢复，但补证据那一轮已经跑过，不再重复触发")
-        tg(f"✅ CoalByte 只读接口已恢复\n{detail}\n补证据那一轮之前已跑过，不再触发。")
+    # 恢复之后的三种处置，都不再每小时发 TG
+    if st["evidence_attempts"] >= MAX_EVIDENCE_ATTEMPTS:
+        log(f"接口已恢复（{detail}），但补证据已尝试 {st['evidence_attempts']} 次达上限，不再触发")
         return 0
 
-    log("接口恢复，dispatch 一轮 CLICK=1 补证据")
+    remaining_h = (renewal.get("remainingSeconds") or 0) / 3600.0
+    if remaining_h > MIN_HOURS_LEFT:
+        log(f"接口已恢复（{detail}），但剩余 {remaining_h:.1f}h > {MIN_HOURS_LEFT}h，"
+            f"没进窗口：不消费次数、不 dispatch，等下一小时")
+        return 0
+
+    log(f"接口恢复且在窗口内（剩余 {remaining_h:.1f}h），dispatch 一轮 CLICK=1 补证据")
     code, b = gh("POST", f"/repos/{REPO}/actions/workflows/renew.yml/dispatches",
                  {"ref": "main", "inputs": {"click": "1"}})
     log(f"dispatch -> {code}")
+    st["evidence_attempts"] = st["evidence_attempts"] + 1
+    st["evidence_last_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    save_state(st)
+
     if code not in (204, 201):
-        tg(f"❌ CoalByte 接口恢复了，但 dispatch 失败：{code} {str(b)[:200]}")
+        tg(f"❌ CoalByte 接口恢复了，但 dispatch 失败（第 {st['evidence_attempts']}/"
+           f"{MAX_EVIDENCE_ATTEMPTS} 次）：{code} {str(b)[:200]}")
         return 1
 
-    st["evidence_done"] = True
-    st["evidence_dispatched_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    save_state(st)
-    tg(f"🔔 CoalByte 接口恢复，已触发一轮点击验证（CLICK=1）\n"
+    tg(f"🔔 CoalByte 接口恢复且在窗口内，已触发点击验证（CLICK=1）\n"
        f"{detail}\n尝试序列：{' / '.join(attempts)}\n"
-       f"去 Actions 看 CoalByte Renewal Probe 最新一次运行。只跑这一轮。")
+       f"第 {st['evidence_attempts']}/{MAX_EVIDENCE_ATTEMPTS} 次；"
+       f"到上限后不再触发。去 Actions 看最新一次运行。")
     return 0
 
 
