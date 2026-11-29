@@ -16,12 +16,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import date
+from datetime import date, datetime, timezone
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "jardanlau2020/coalbyte-renew")
 GH = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 EMAIL = os.environ.get("EMAIL", "")
 SID = (os.environ.get("SERVER_IDS") or "").split(",")[0].strip()
+_ALL_IDS = [s.strip() for s in (os.environ.get("SERVER_IDS") or "").split(",") if s.strip()]
 MIN_HOURS_LEFT = float(os.environ.get("MIN_HOURS_LEFT") or "72")
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 TG_CHAT = os.environ.get("TG_CHAT_ID") or ""
@@ -118,7 +119,25 @@ def api_alive(tries=TRIES, wait=WAIT):
     return False, last, {}, attempts
 
 
+def remaining_hours(renewal):
+    """剩余小时数。缺 remainingSeconds 就用 expiresAt 现算；两者都不可信 → None（不当作 0）。"""
+    rs = renewal.get("remainingSeconds")
+    if isinstance(rs, (int, float)):
+        return rs / 3600.0
+    exp = renewal.get("expiresAt")
+    try:
+        dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (dt - datetime.now(timezone.utc)).total_seconds() / 3600.0
+    except Exception as exc:
+        log(f"remainingSeconds 缺失且 expiresAt 解析失败：{exp!r} {type(exc).__name__}: {exc}")
+        return None
+
+
 def main():
+    if len(_ALL_IDS) > 1:
+        log(f"注意：liveness 只盯第一台 {SID}；其余 {_ALL_IDS[1:]} 不参与判活")
     st = load_state()
     st.setdefault("evidence_attempts", 0)
     alive, detail, renewal, attempts = api_alive()
@@ -141,7 +160,17 @@ def main():
         log(f"接口已恢复（{detail}），但补证据已尝试 {st['evidence_attempts']} 次达上限，不再触发")
         return 0
 
-    remaining_h = (renewal.get("remainingSeconds") or 0) / 3600.0
+    remaining_h = remaining_hours(renewal)
+    if remaining_h is None:
+        log("接口恢复但剩余时间读不出来：不消费次数、不 dispatch")
+        today = date.today().isoformat()
+        if st.get("last_alert_date") != today:
+            tg(f"⚠️ CoalByte 接口恢复，但剩余时间字段读不出来\n{detail}\n"
+               f"本轮不 dispatch（不白烧补证据额度）\n今天只发这一条。")
+            st["last_alert_date"] = today
+            save_state(st)
+        return 0
+
     if remaining_h > MIN_HOURS_LEFT:
         log(f"接口已恢复（{detail}），但剩余 {remaining_h:.1f}h > {MIN_HOURS_LEFT}h，"
             f"没进窗口：不消费次数、不 dispatch，等下一小时")
