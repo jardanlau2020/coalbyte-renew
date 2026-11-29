@@ -53,6 +53,9 @@ jobs:
             echo "未配置 CB_PASSWORD，跳过浏览器，只做接口探针"
           fi
 
+      - name: 逻辑单测（三个不变量）
+        run: python tests/test_logic.py
+
       - name: 探测（CLICK=1 时才点击；默认只判定并提醒）
         env:
           EMAIL: ${{ secrets.EMAIL }}
@@ -74,7 +77,7 @@ jobs:
           path: |
             diag/
             *.png
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 14
 
       - name: 复查线上到期时间（只读）
@@ -102,22 +105,28 @@ jobs:
       - name: 更新时间戳与状态
         if: always()
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt
-          git add renew_state.json 2>/dev/null || true
+          # 不许吞错：文件不存在就明说，不要 2>/dev/null || true
+          if [ -f renew_state.json ]; then
+            git add -- time.txt renew_state.json
+          else
+            echo "renew_state.json 不存在（本轮没写过状态），只提交 time.txt"
+            git add -- time.txt
+          fi
           if git diff --cached --quiet; then
             echo "No need to commit"
             exit 0
           fi
-          # 在分支上被 dispatch 时不要把分支 rebase 到 main（add/add 必冲突），
-          # 只在默认分支上落盘。分支上的状态本来也不该写回 main。
+          # 不从 payload 猜默认分支：schedule 事件里有没有该字段没被证实。
+          # 取不到就炸，绝不静默退出——静默 = 状态永不落盘 + liveness 无限 dispatch。
+          DEFAULT_BRANCH="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          : "${DEFAULT_BRANCH:?没有解析到默认分支名，拒绝写回判断}"
           if [ "${GITHUB_REF_NAME}" != "${DEFAULT_BRANCH}" ]; then
             echo "本次在分支 ${GITHUB_REF_NAME} 上运行，状态不写回（只在 ${DEFAULT_BRANCH} 落盘）"
-            git checkout -- . 2>/dev/null || true
             exit 0
           fi
           git commit -m "time: Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
