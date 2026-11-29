@@ -2,8 +2,13 @@ name: CoalByte Renewal Probe
 
 on:
   workflow_dispatch:
+    inputs:
+      click:
+        description: "1 = 真点一次并验证点击链路（仅补证据用）；0 = 只判定并提醒人来点（默认）"
+        required: false
+        default: "0"
   schedule:
-    # 错开整点。探测每 6 小时一次：周期 5 天，窗口 72h，留足缓冲又不打扰对方
+    # 错开整点。探测每 6 小时一次：周期 5 天，窗口 96h，留足缓冲又不打扰对方
     - cron: '23 */6 * * *'
 
 permissions:
@@ -51,6 +56,8 @@ jobs:
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
           MIN_HOURS_LEFT: ${{ vars.MIN_HOURS_LEFT }}
           ALERT_COOLDOWN_HOURS: ${{ vars.ALERT_COOLDOWN_HOURS }}
+          # 默认 0：只判定 + 提醒人点。仅当手动 dispatch 传 click=1 才真点（补证据用）
+          CLICK: ${{ github.event.inputs.click || '0' }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TZ: Asia/Shanghai
