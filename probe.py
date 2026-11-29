@@ -23,7 +23,7 @@ run 46217556055：页面上确实有 `Renew Server (5 Days)`，但脚本报「�
   CB_PASSWORD               Supabase 密码；没有就只能读数不能点
   MIN_HOURS_LEFT            剩余低于此值才动手，默认 72（仓库变量覆盖为 96）
   ALERT_COOLDOWN_HOURS      同一服务器告警最小间隔，默认 12
-  CLICK                     1=真点（默认 1），0=只判定不点
+  CLICK                     默认 0＝只判定并提醒人点；显式 CLICK=1 才真点（仅用于验证点击链路）
   HEADLESS                  默认 1
   BROWSER_EXE               本地调试用浏览器路径
   TG_BOT_TOKEN / TG_CHAT_ID 通知
@@ -47,7 +47,7 @@ MIN_HOURS_LEFT = float(os.environ.get("MIN_HOURS_LEFT") or "72")
 COOLDOWN_H = float(os.environ.get("ALERT_COOLDOWN_HOURS") or "12")
 STATE_FILE = os.environ.get("STATE_FILE") or "renew_state.json"
 HEADLESS = (os.environ.get("HEADLESS") or "1").lower() not in ("0", "false", "no")
-DO_CLICK = (os.environ.get("CLICK") or "1") not in ("0", "false", "no")
+DO_CLICK = (os.environ.get("CLICK") or "0").lower() in ("1", "true", "yes")
 TG_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 TG_CHAT = os.environ.get("TG_CHAT_ID") or ""
 
@@ -176,7 +176,8 @@ def renew_with_browser(sid, email, password):
     from playwright.sync_api import sync_playwright
 
     res = {"stage": "start", "matched": 0, "clicked": False, "dialog": False,
-           "turnstile": False, "http": None, "body": "", "error": "", "selector": ""}
+           "turnstile": False, "http": None, "body": "", "error": "", "selector": "",
+           "visible": None, "enabled": None}
 
     sess, err = supa_login(email, password)
     if err:
@@ -258,6 +259,17 @@ def renew_with_browser(sid, email, password):
             res["selector"] = used or ""
             label = (target.inner_text() or "").strip()
             log(f"  命中入口 {label!r}（策略 {used}）")
+            try:
+                res["visible"] = target.is_visible()
+            except Exception as exc:
+                res["visible"] = None
+                log(f"  is_visible 异常：{type(exc).__name__}: {exc}")
+            try:
+                res["enabled"] = target.is_enabled()
+            except Exception as exc:
+                res["enabled"] = None
+                log(f"  is_enabled 异常：{type(exc).__name__}: {exc}")
+            log(f"  visible={res['visible']} enabled={res['enabled']}")
 
             if not DO_CLICK:
                 res.update(stage="judged_only", error="CLICK=0，只判定未点击")
@@ -404,6 +416,38 @@ def main():
                     "expires_at": after or before,
                     "stage": r["stage"], "clicked": r["clicked"],
                     "http": r["http"], "error": r["error"][:400]})
+
+        # CLICK=0（默认）：只判定 + 提醒人点。这不是失败，退出码保持 0。
+        if r["stage"] == "judged_only":
+            clickable = bool(r.get("visible") and r.get("enabled") is not False)
+            last = rec.get("last_alert_at")
+            cooled = bool(last) and (hours_since(last) or 1e9) < COOLDOWN_H
+            servers[sid] = rec
+            save_state(state)
+            if cooled:
+                log(f"[{sid}] {COOLDOWN_H}h 内已提醒过，静默（入口可点={clickable}）")
+                continue
+            if clickable:
+                send_tg(f"🔔 CoalByte 到续期窗口，请手点一次\n"
+                        f"服务器 {sid}｜剩余 {remaining_h:.1f}h｜到期 {before}\n"
+                        f"页面 https://coalbyte.com/en/dashboard/server?id={sid}&tab=overview\n"
+                        f"点「Renew Server」→ 弹窗里点「Confirm Renewal」→ 等 Turnstile 转绿\n"
+                        f"判定：入口存在且可点（脚本未点击）\n"
+                        f"账号 {mask(EMAIL)}\n时间 {time.strftime('%Y-%m-%d %H:%M:%S')}")
+                rec["last_alert_at"] = datetime.now(timezone.utc).isoformat()
+                rec["last_verdict"] = "clickable"
+            else:
+                send_tg(f"⚠️ CoalByte 入口存在但当前不可点\n服务器 {sid}｜剩余 {remaining_h:.1f}h\n"
+                        f"visible={r.get('visible')} enabled={r.get('enabled')} "
+                        f"selector={r['selector']}\n"
+                        f"账号 {mask(EMAIL)}\n时间 {time.strftime('%Y-%m-%d %H:%M:%S')}")
+                rec["last_alert_at"] = datetime.now(timezone.utc).isoformat()
+                rec["last_verdict"] = "present_blocked"
+                failed = True
+            servers[sid] = rec
+            save_state(state)
+            continue
+
         if ok:
             rec["last_renew_at"] = datetime.now(timezone.utc).isoformat()
             rec["last_alert_at"] = None
