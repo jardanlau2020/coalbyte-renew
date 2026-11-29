@@ -1,0 +1,87 @@
+name: CoalByte API Liveness
+
+# 只干一件事：每小时的只读判活。恢复且在窗口内 → 触发一次点击验证，之后闭嘴。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '11 * * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+# 与 renew.yml 共用提交锁；这里不抢占（一小时一次，取消反而会丢状态）
+concurrency:
+  group: coalbyte-repo-commit
+  cancel-in-progress: false
+
+jobs:
+  liveness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: 设置 Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: 安装依赖
+        run: pip install curl_cffi
+
+      - name: 判活（恢复且在窗口内则触发一次 CLICK=1 验证）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMAIL: ${{ secrets.EMAIL }}
+          SERVER_IDS: ${{ secrets.SERVER_IDS }}
+          MIN_HOURS_LEFT: ${{ vars.MIN_HOURS_LEFT }}
+          MAX_EVIDENCE_ATTEMPTS: '3'
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TZ: Asia/Shanghai
+        run: python -u liveness.py
+
+      - name: 提交判活状态
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # 不许吞错：这个文件本该一直存在（仓库里有初始版本）
+          test -f .state/liveness.json || { echo "::error::.state/liveness.json 不存在，判活状态无法落盘"; exit 1; }
+          git add -- .state/liveness.json
+          if git diff --cached --quiet; then
+            echo "No state change"
+            exit 0
+          fi
+          # 不从 payload 猜默认分支（schedule 事件是否带该字段未被证实）；
+          # 取不到就炸，静默跳过等于状态永不落盘 + liveness 无限 dispatch
+          DEFAULT_BRANCH="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          : "${DEFAULT_BRANCH:?没有解析到默认分支名，拒绝写回判断}"
+          if [ "${GITHUB_REF_NAME}" != "${DEFAULT_BRANCH}" ]; then
+            echo "本次在分支 ${GITHUB_REF_NAME} 上运行，状态不写回（只在 ${DEFAULT_BRANCH} 落盘）"
+            exit 0
+          fi
+          git commit -m "state: liveness $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+          for attempt in 1 2 3; do
+            git fetch origin main
+            if ! git rebase origin/main; then
+              echo "::error::rebase 冲突，未推送（第 $attempt 次）"
+              exit 1
+            fi
+            if git push origin HEAD:main; then
+              echo "pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "push 失败，5s 后重试（第 $attempt 次）"
+            sleep 5
+          done
+          echo "::error::三次 push 均失败，状态未落盘；evidence_attempts 计数可能回退"
+          exit 1

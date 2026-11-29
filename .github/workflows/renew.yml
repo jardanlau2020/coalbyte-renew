@@ -2,22 +2,31 @@ name: CoalByte Renewal Probe
 
 on:
   workflow_dispatch:
+    inputs:
+      click:
+        description: "1 = 真点一次并验证点击链路（仅补证据用）；0 = 只判定并提醒人来点（默认）"
+        required: false
+        default: "0"
   schedule:
-    # 错开整点。探测每 6 小时一次：周期 5 天，窗口 72h，留足缓冲又不打扰对方
+    # 错开整点。探测每 6 小时一次：周期 5 天，窗口 96h，留足缓冲又不打扰对方
     - cron: '23 */6 * * *'
 
 permissions:
   contents: write
   actions: write
 
+# 与 liveness.yml 共用同一个提交锁，避免两个 workflow 同时 push main
 concurrency:
-  group: coalbyte-probe
-  cancel-in-progress: true
+  group: coalbyte-repo-commit
+  cancel-in-progress: false
 
 jobs:
   probe-coalbyte:
+    # 时间预算：单台最坏 read_live 120s ×2 + 浏览器约 3 分钟 + 装浏览器约 2 分钟
+    # ≈ 8 分钟。**本 workflow 只支持 1 台**；SERVER_IDS 加第二台请先调大这个值，
+    # 否则可能在「点击之后、复查之前」被砍，点完没证据。
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -36,7 +45,7 @@ jobs:
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
         run: |
           pip install curl_cffi
-          # 只有配了 CB_PASSWORD 才做浏览器可点性判定；否则只跑接口探针
+          # 只有配了 CB_PASSWORD 才做浏览器判定；否则只跑接口探针
           if [ -n "${CB_PASSWORD}" ]; then
             pip install playwright
             python -m playwright install --with-deps chromium
@@ -44,17 +53,32 @@ jobs:
             echo "未配置 CB_PASSWORD，跳过浏览器，只做接口探针"
           fi
 
-      - name: 探测并告警（不点击、不续期）
+      - name: 逻辑单测（三个不变量）
+        run: python tests/test_logic.py
+
+      - name: 探测（CLICK=1 时才点击；默认只判定并提醒）
         env:
           EMAIL: ${{ secrets.EMAIL }}
           CB_PASSWORD: ${{ secrets.CB_PASSWORD }}
           SERVER_IDS: ${{ secrets.SERVER_IDS }}
           MIN_HOURS_LEFT: ${{ vars.MIN_HOURS_LEFT }}
           ALERT_COOLDOWN_HOURS: ${{ vars.ALERT_COOLDOWN_HOURS }}
+          CLICK: ${{ github.event.inputs.click || '0' }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TZ: Asia/Shanghai
         run: python -u probe.py
+
+      - name: 上传诊断（截图 + 选择器 count + 按钮文案）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-diag
+          path: |
+            diag/
+            *.png
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: 复查线上到期时间（只读）
         if: always()
@@ -78,24 +102,53 @@ jobs:
                   print("[verify] %s FAILED %s: %s" % (sid, type(exc).__name__, exc))
           PY
 
-      - name: 更新时间戳
+      - name: 更新时间戳与状态
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
-          git add time.txt
-          git add renew_state.json 2>/dev/null || true
+          # 不许吞错：文件不存在就明说，不要 2>/dev/null || true
+          if [ -f renew_state.json ]; then
+            git add -- time.txt renew_state.json
+          else
+            echo "renew_state.json 不存在（本轮没写过状态），只提交 time.txt"
+            git add -- time.txt
+          fi
           if git diff --cached --quiet; then
             echo "No need to commit"
-          else
-            git commit -m "time: Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
-            git pull --rebase origin main || true
-            git push origin main
+            exit 0
           fi
+          # 不从 payload 猜默认分支：schedule 事件里有没有该字段没被证实。
+          # 取不到就炸，绝不静默退出——静默 = 状态永不落盘 + liveness 无限 dispatch。
+          DEFAULT_BRANCH="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          : "${DEFAULT_BRANCH:?没有解析到默认分支名，拒绝写回判断}"
+          if [ "${GITHUB_REF_NAME}" != "${DEFAULT_BRANCH}" ]; then
+            echo "本次在分支 ${GITHUB_REF_NAME} 上运行，状态不写回（只在 ${DEFAULT_BRANCH} 落盘）"
+            exit 0
+          fi
+          git commit -m "time: Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+          for attempt in 1 2 3; do
+            git fetch origin main
+            if ! git rebase origin/main; then
+              echo "::error::rebase 冲突，未推送（第 $attempt 次）"
+              exit 1
+            fi
+            # 用 HEAD:main：本 workflow 可能在分支上被 dispatch，裸 main 会报
+            # "src refspec main does not match any"
+            if git push origin HEAD:main; then
+              echo "pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "push 失败，5s 后重试（第 $attempt 次）"
+            sleep 5
+          done
+          echo "::error::三次 push 均失败，状态未落盘"
+          exit 1
 
       # 只删 7 天前的旧记录，且永远跳过最新一条（也就是本次运行的记录）。
-      # 旧写法「count>1 就删」会把验证用的那条一起冲掉。
       - name: 清理 7 天前的运行记录（保留最新一条）
         if: always()
         env:

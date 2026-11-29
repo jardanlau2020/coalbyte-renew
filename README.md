@@ -1,69 +1,106 @@
-# coalbyte-renew (jardanlau2020)
+# coalbyte-renew
 
-Fork 自 **ldsceoceo/coalbyte-renew**（2026-11-27 06:24 UTC 最后提交），在它上面做了三处实质改动，原因是上游的实现方式在 2026-11-27 已经跑不通了。
+CoalByte 免费面板服务器的**续期探测与告警**。默认不自动续期——点的事交给人在浏览器里做。
 
-## 为什么不能直接用上游
+## 这个仓库为什么长这样
 
-上游 `app.py` 只发裸 HTTP：
-
-```
-POST https://coalbyte.com/api/pelican/renew
-{"serverId":"...","email":"...","serverType":"generic"}
-```
-
-2026-11-27 11:46 UTC 在 GitHub Actions 上真实运行，回显是失败：
+上游 `ldsceoceo/coalbyte-renew` 用裸 HTTP 直接 POST 续期，2026-11-27 在 Actions 上实跑被拒：
 
 ```
 HTTP 403
 {"success":false,
- "error":"Verificarea de securitate Cloudflare Turnstile este obligatorie. Reînnoirea automată prin scripturi este interzisă.",
- "error_en":"Cloudflare Turnstile verification is required"}
+ "error":"Verificarea de securitate Cloudflare Turnstile este obligatorie.
+          Reînnoirea automată prin scripturi este interzisă.",
+ "error_en":"Cloudflare Turnstile verification is required.
+             Automated renewals via scripts are prohibited."}
 ```
 
-对面明确要求 Cloudflare Turnstile，并且写明"禁止脚本自动续期"。
-
-从面板前端 chunk（`app/[lang]/dashboard/server/page-*.js`）还原出的现行契约：
+从面板前端 chunk 还原出的现行契约（**仅供记录，本仓库不用它提交**）：
 
 ```
 POST /api/pelican/renew
-{"serverId":"<id>","email":"<email>","serverType":"generic",
- "turnstileToken":"<cf-turnstile-response>"}
-Turnstile sitekey 0x4AAAAAAGUbJl92hTCCKCV2，appearance="always"（可见勾选框）
+{"serverId","email","serverType","turnstileToken"}
+Turnstile sitekey 0x4AAAAAAGUbJl92hTCCKCV2，appearance "always"，挂在续期弹窗里
 ```
 
-只读接口仍然免鉴权，用来复核续期有没有真的生效：
+对方明确禁止脚本自动续期，所以本仓库只做三件事：读到期时间、到窗口提醒人来点、把可点性判定结果一起发出来。
+
+## 两个脚本
+
+| 文件 | 作用 | 触发 |
+|---|---|---|
+| `probe.py` | 读 `expiresAt` / `remainingSeconds` / `canRenew`；到窗口后开浏览器判定「Renew Server」入口是否可见可点；发 TG | `renew.yml`，cron `23 */6 * * *` |
+| `liveness.py` | 每小时只读判活；接口恢复且进窗口时 dispatch 一次 `click=1` 补证据 | `liveness.yml`，cron `11 * * * *` |
+
+只读接口（免鉴权，用来核实）：
 
 ```
-GET /api/pelican/server?id=<id>&email=<email>
+GET https://coalbyte.com/api/pelican/server?id=<serverId>&email=<email>
 -> server.renewal{expiresAt, remainingSeconds, canRenew, exempt}
 ```
 
-注意：这个 GET **没有**续期副作用。上游注释里"expiresAt 恒等于请求时刻+5天"的说法与实测不符——本仓库 2026-11-27 连续两次读取，`expiresAt` 始终是 `2026-12-01T09:00:07Z`（= 服务器创建时间 + 5 天）。
+这个接口会**三态抖动**：`200` / `curl(28) 45s 超时` / `404 {"error":"Server not found."}`，同一分钟内能看到两种。所以探针必须重试，且**任意一次 200 就算活**。
 
-## 本 fork 的改动
+## 变量与 Secret
 
-1. `app.py` → `renew.py`：两条路。
-   - **A 路**：配置了 `CB_PASSWORD` 时用 Playwright 真浏览器登录 → 打开服务器面板页 → 等 Turnstile 出 token → 在页面上下文里 fetch 续期 → 再读 `expiresAt` 复核。
-   - **B 路**：没有密码时仍发一次裸 HTTP，把 403 原文打进日志、标 NOT RUN、exit 1，不写状态文件、不伪造成功。
-2. 删掉上游那个 `bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)` 步骤——它把仓库 secrets 暴露给第三方域名下发的脚本，而 Coalbyte 的 `/api/pelican/*` 直连可答，不需要代理。
-3. cron 从 `0 0 */2 * *` 改成 `17 3 */2 * *`，避开整点。
-4. 门控改成看线上真实剩余时间（`MIN_HOURS_LEFT`，默认 72h）。原因：状态文件只在**成功**时写，403 永远不写，只靠状态文件会导致每次 cron 都重试一次、每两天报一次假警。现在剩余 >72h 直接静默跳过，不动手、不请求续期、不发 TG。
-
-## 实测对照（2026-11-29 02:25）
-
-人工在浏览器点过一次 Renew 后，线上到期时间从 `2026-12-01T09:00:07Z` 变成 `2026-12-02T17:46:26Z`（= 续期时刻 + 5 天），验证了"续期就是重置为 +5 天"这个语义。同一次读取：
-
-```
-剩余 95.3h > 72.0h，未到窗口，跳过（不请求续期、不发 TG）
-```
-
-## Secrets
-
-| 名称 | 必需 | 说明 |
+| 名称 | 类型 | 说明 |
 |---|---|---|
-| `EMAIL` | 是 | CoalByte 账号邮箱 |
-| `SERVER_IDS` | 是 | 服务器 identifier，逗号分隔（实测 `aa51a4eb`） |
-| `CB_PASSWORD` | 否 | 配了才走 A 路；不配就是 B 路，会明确报 NOT RUN |
-| `TG_BOT_TOKEN` / `TG_CHAT_ID` | 否 | 只有真正发起续期时才通知 |
+| `EMAIL` | secret | 账号邮箱 |
+| `SERVER_IDS` | secret | 服务器 identifier，逗号分隔（当前 `aa51a4eb`）。**probe 支持多台，liveness 只盯第一台** |
+| `CB_PASSWORD` | secret | Supabase 密码。不配 → 只做接口探针，不做浏览器判定 |
+| `TG_BOT_TOKEN` / `TG_CHAT_ID` | secret | 通知 |
+| `MIN_HOURS_LEFT` | **variable** | 剩余低于此值才动手，当前 **96**（周期实测 5 天 / 120 小时）。代码默认 72，以变量为准 |
+| `ALERT_COOLDOWN_HOURS` | **variable** | 同类告警最小间隔，当前 12 |
 
-`RENEW_INTERVAL_HOURS` 放在 **Variables**（默认 84）。
+`workflow_dispatch` 有输入 `click`，默认 `"0"`：
+
+- `click=0`（默认）：只判定 + 提醒人来点，`exit 0`。
+- `click=1`：真点一次并核实 `expiresAt` 是否变化。**只用于补证据**，由 liveness 自动触发，封顶 3 次。
+
+## 状态文件
+
+`.state/liveness.json`
+
+```json
+{"evidence_attempts": 0, "last_alert_date": ""}
+```
+
+- `evidence_attempts`：已触发过几次 `click=1` 补证据，上限 **3**。
+- `last_alert_date`：接口不可用告警的日期，一天最多一条。
+
+**额度怎么复位**：补证据烧完 3 次后**没有自愈路径**。要重新武装，改 `.state/liveness.json` 把 `evidence_attempts` 归零并提交到 `main`：
+
+```bash
+# 本地
+echo '{"evidence_attempts": 0, "last_alert_date": ""}' > .state/liveness.json
+git commit -am "state: reset evidence_attempts" && git push
+```
+
+`last_alert_date` 同理——写成空串，下一条接口告警就能立刻发出（否则要等次日）。
+
+`renew_state.json` 是 probe 的告警冷却与最近判定记录（`last_alert_at` / `stage` / `expires_at`），一般不用手改。
+
+## 失败分档（读日志先看这个）
+
+| stage | 含义 | 下一步 |
+|---|---|---|
+| `judged_only` | 到窗口，入口可见可点，**脚本没点** | 人去点 |
+| `not_found` | 页面上找不到 `Renew Server` | 看 artifact 里的按钮清单 |
+| `click_failed` / `confirm_failed` | 匹配到了但点不动 | 看 `diag/*.png` |
+| `after_unavailable` | 点击已发出，但事后读不到到期时间 | **结果未知，不是没生效**；接口稳定后重跑 |
+| `present_blocked` | 入口存在但不可点 | 服务端状态问题 |
+
+## 诊断产物
+
+每次运行会生成 `diag/probe_diag.json`（各选择器 `count`、按钮文案、截图路径、`[NET]` 抓到的续期响应）和 `diag/*.png`，通过 artifact `probe-diag` 上传，保留 14 天。`diag/` 已在 `.gitignore` 里，永不入库。
+
+## 本地自检
+
+```bash
+python tests/test_logic.py        # 三个不变量：空 renewal≠0 天 / 窗口外不消费 / 上限 3
+```
+
+## 已知边界
+
+- `/api/pelican/server` 2026-11-29 起三态抖动，读不到时脚本只报「接口不可用」，不会把 unknown 说成「没续期」。
+- 点击链路的验收（`clicked=True` + `expiresAt` 变化 + `[NET] POST /api/pelican/renew -> 200`）在抖动期间**没有证据**，接口恢复后由 liveness 自动补一次。
