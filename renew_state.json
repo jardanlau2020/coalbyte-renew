@@ -6,8 +6,14 @@
       "renewal_days": 5
     },
     "aa51a4eb": {
-      "last_alert_at": "2026-11-29T05:20:38.912172+00:00"
+      "last_alert_at": "2026-11-30T19:35:45.514850+00:00",
+      "last_run_at": "2026-11-30T19:35:45.514625+00:00",
+      "stage": "not_found",
+      "clicked": false,
+      "http": null,
+      "error": "未匹配任何续期入口；按钮：['DISCORD COMMUNITY & SUPPORT', 'BACK TO HOMEPAGE']",
+      "expires_at": "2026-12-04T11:34:00.412Z"
     }
   },
-  "updated_at": "2026-11-29T05:20:38.912194+00:00"
+  "updated_at": "2026-11-30T19:35:45.514854+00:00"
 }
