@@ -6,14 +6,15 @@
       "renewal_days": 5
     },
     "aa51a4eb": {
-      "last_alert_at": "2026-11-30T19:35:45.514850+00:00",
-      "last_run_at": "2026-12-01T06:47:16.214749+00:00",
-      "stage": "confirm_failed",
-      "clicked": true,
+      "last_alert_at": "2026-12-01T16:22:20.280720+00:00",
+      "last_run_at": "2026-12-01T16:22:19.568681+00:00",
+      "stage": "judged_only",
+      "clicked": false,
       "http": null,
-      "error": "TimeoutError: Locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for get_by_role(\"button\", name=re.compile(r\"Confirm Renewal|Confirmă Reînnoirea\", re.IGNORECASE)).first\n    - locator resolved to <button disabled type=\"button\" class=\"px-5 py-2.5 rounded-xl font-oxanium text-xs font-bold transition-all flex items-center gap-2 shadow-md bg-white/5 text-neutral-500 cursor-not-allowed borde",
-      "expires_at": "2026-12-04T11:34:00.412Z"
+      "error": "CLICK=0，只判定未点击",
+      "expires_at": "2026-12-04T11:34:00.412Z",
+      "last_verdict": "clickable"
     }
   },
-  "updated_at": "2026-12-01T06:47:16.214777+00:00"
+  "updated_at": "2026-12-01T16:22:20.280736+00:00"
 }
