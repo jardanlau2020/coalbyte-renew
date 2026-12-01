@@ -7,13 +7,13 @@
     },
     "aa51a4eb": {
       "last_alert_at": "2026-11-30T19:35:45.514850+00:00",
-      "last_run_at": "2026-11-30T19:35:45.514625+00:00",
-      "stage": "not_found",
-      "clicked": false,
+      "last_run_at": "2026-12-01T06:47:16.214749+00:00",
+      "stage": "confirm_failed",
+      "clicked": true,
       "http": null,
-      "error": "未匹配任何续期入口；按钮：['DISCORD COMMUNITY & SUPPORT', 'BACK TO HOMEPAGE']",
+      "error": "TimeoutError: Locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for get_by_role(\"button\", name=re.compile(r\"Confirm Renewal|Confirmă Reînnoirea\", re.IGNORECASE)).first\n    - locator resolved to <button disabled type=\"button\" class=\"px-5 py-2.5 rounded-xl font-oxanium text-xs font-bold transition-all flex items-center gap-2 shadow-md bg-white/5 text-neutral-500 cursor-not-allowed borde",
       "expires_at": "2026-12-04T11:34:00.412Z"
     }
   },
-  "updated_at": "2026-11-30T19:35:45.514854+00:00"
+  "updated_at": "2026-12-01T06:47:16.214777+00:00"
 }
